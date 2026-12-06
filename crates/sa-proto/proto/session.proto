@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package sys_analyzer.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service AgentService {
+  rpc Session(stream AgentMessage) returns (stream ControllerMessage);
+}
+
+message AgentMessage {
+  oneof message {
+    Registration registration = 1;
+    Heartbeat heartbeat = 2;
+  }
+}
+
+message Registration {
+  string agent_id = 1;
+  string instance_id = 2;
+  string hostname = 3;
+  string os = 4;
+  string kernel_version = 5;
+  string agent_version = 6;
+  uint32 max_concurrency = 7;
+}
+
+message Heartbeat {
+  google.protobuf.Timestamp timestamp = 1;
+}
+
+message ControllerMessage {
+  oneof message {
+    RegistrationAccepted registration_accepted = 1;
+  }
+}
+
+message RegistrationAccepted {}
