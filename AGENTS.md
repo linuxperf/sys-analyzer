@@ -18,6 +18,10 @@
 - If code seems to need a comment to be understood, refactor it (rename, extract a function, simplify logic) rather than explaining it.
 - Put rationale, trade-offs, and context in PR/commit messages, ADRs (`docs/adr/`), or issue files, not in the source.
 
+### Run tests directly on the host OS
+
+- Run all tests, including coverage runs, directly on the local host operating system. Virtual machines and containers are prohibited for test execution.
+
 ### Require 100% code coverage
 
 - After implementing code changes, run the test suite with coverage enabled and add tests for uncovered code. Repeat until the tests pass and the coverage report shows 100% project-wide code coverage before marking the work complete.
