@@ -1,3 +1,27 @@
+## Coding principles
+
+### Prefer mature third-party libraries
+
+- Before writing non-trivial functionality (parsing, CLI handling, HTTP, retries, date/time, serialization, concurrency, etc.), check whether a mature, well-maintained library already solves it, and use it instead of hand-rolling.
+- "Mature" means: widely adopted, actively maintained, stable API, permissive license.
+- Only write custom code when no suitable library exists or the dependency cost clearly outweighs the benefit; state the reason in the PR/commit message.
+
+### Human readability first
+
+- Optimize for code that a human can read and maintain; prefer clarity over cleverness, brevity, or micro-optimization.
+- Use descriptive names, small focused functions, and straightforward control flow; avoid deep nesting and dense one-liners.
+- Only trade readability for performance when there is a measured need, and record the trade-off in the PR/commit message.
+
+### No code comments
+
+- Do not write comments in code. Express intent through clear names, types, and structure instead.
+- If code seems to need a comment to be understood, refactor it (rename, extract a function, simplify logic) rather than explaining it.
+- Put rationale, trade-offs, and context in PR/commit messages, ADRs (`docs/adr/`), or issue files, not in the source.
+
+### Require 100% code coverage
+
+- After implementing code changes, run the test suite with coverage enabled and add tests for uncovered code. Repeat until the tests pass and the coverage report shows 100% project-wide code coverage before marking the work complete.
+
 ## Agent skills
 
 ### Issue tracker
