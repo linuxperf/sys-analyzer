@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust Knowledge"
+  short_description: "Curate Rust knowledge sources"
+  default_prompt: "Use $rust-knowledge to refresh curated Rust API and design knowledge."
