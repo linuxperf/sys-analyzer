@@ -4,3 +4,28 @@ allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "use tracing::info!/warn!/error!" },
+    { path = "std::io::stderr", reason = "use tracing::info!/warn!/error!" },
+
+    { path = "env_logger::init", reason = "use tracing_subscriber (see crate::telemetry)" },
+    { path = "env_logger::builder", reason = "use tracing_subscriber (see crate::telemetry)" },
+
+    { path = "tracing::subscriber::set_global_default", reason = "use crate::telemetry::init" },
+    { path = "tracing_subscriber::util::SubscriberInitExt::init", reason = "use crate::telemetry::init" },
+    { path = "tracing_subscriber::util::SubscriberInitExt::try_init", reason = "use crate::telemetry::init" },
+    { path = "tracing_subscriber::fmt::init", reason = "use crate::telemetry::init" },
+]
+
+disallowed-types = [
+    { path = "std::io::Stdout", reason = "use tracing" },
+    { path = "std::io::Stderr", reason = "use tracing" },
+]
+
+disallowed-macros = [
+    { path = "log::trace", reason = "use tracing::trace!" },
+    { path = "log::debug", reason = "use tracing::debug!" },
+    { path = "log::info",  reason = "use tracing::info!" },
+    { path = "log::warn",  reason = "use tracing::warn!" },
+    { path = "log::error", reason = "use tracing::error!" },
+]

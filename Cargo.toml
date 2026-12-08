@@ -67,3 +67,7 @@ map_err_ignore = "deny"
 
 cfg_not_test = "deny"
 clone_on_ref_ptr = "deny"
+
+disallowed_methods = "deny"
+disallowed_types   = "deny"
+disallowed_macros  = "deny"
