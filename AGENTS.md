@@ -18,13 +18,6 @@
 - If code seems to need a comment to be understood, refactor it (rename, extract a function, simplify logic) rather than explaining it.
 - Put rationale, trade-offs, and context in PR/commit messages, ADRs (`docs/adr/`), or issue files, not in the source.
 
-### Never panic; handle every error
-
-- The program must never panic. Return every failure as a `Result` with a typed error and propagate it with `?`.
-- Handle every error deliberately: propagate it, recover with an explicit fallback, or report it (an API error response, a per-field error, a stderr message with a non-zero exit code). Silently discarding an error (`let _ = ...`, `.ok()` that drops it) is not handling it.
-- Use fallible forms in place of panicking ones: `?` or `ok_or_else` instead of `unwrap`/`expect`; `get` instead of indexing and slicing; `checked_*` or `saturating_*` for arithmetic that can overflow or divide by zero. Keep `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `assert!`, and `debug_assert!` out of non-test code.
-- Test code (`#[cfg(test)]` modules and `tests/`) is exempt: a panic is how a test fails.
-
 ### Bound every await in connection handling
 
 - Every `.await` in code that handles a connection (the gRPC Session on Agent and Controller, REST handlers, CLI HTTP calls) must be bounded by a timeout: wrap it in `tokio::time::timeout`, or use the library's own timeout setting, so a stalled peer can never hang the task.
