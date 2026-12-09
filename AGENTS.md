@@ -23,6 +23,11 @@
 - Every `.await` in code that handles a connection (the gRPC Session on Agent and Controller, REST handlers, CLI HTTP calls) must be bounded by a timeout: wrap it in `tokio::time::timeout`, or use the library's own timeout setting, so a stalled peer can never hang the task.
 - An elapsed timeout is an error: return it as a typed error and handle it like any other failure.
 
+### Use `tracing` for all logging
+
+- Use the `tracing` crate for all logging; bypassing `tracing` is prohibited.
+- Do not use the `log` crate, `println!`/`eprintln!`, `print!`/`eprint!`, `dbg!`, direct `stdout`/`stderr` writes, custom logging helpers, or any other logging library for log output.
+
 ### Run tests directly on the host OS
 
 - Run all tests, including coverage runs, directly on the local host operating system. Virtual machines and containers are prohibited for test execution.
