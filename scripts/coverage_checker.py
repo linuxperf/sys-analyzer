@@ -19,9 +19,7 @@ class MetricCoverage:
 
     @property
     def percent(self) -> float:
-        if self.count == 0:
-            return 0.0
-        return (self.covered / self.count) * 100.0
+        return (self.covered / self.count) * 100.0 if self.count else 0.0
 
     @property
     def is_complete(self) -> bool:
@@ -48,24 +46,42 @@ def is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def load_llvm_cov_report(manifest_path: Path | None = None) -> dict[str, Any]:
-    command = ["cargo", "llvm-cov", "--workspace", "--json", "--summary-only"]
+def run_cargo_llvm_cov(
+    subcommand: Sequence[str],
+    manifest_path: Path | None = None,
+    *,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    command = ["cargo", "llvm-cov", *subcommand]
     if manifest_path is not None:
         command.extend(["--manifest-path", str(manifest_path)])
 
+    label = "cargo llvm-cov report" if subcommand[0] == "report" else "cargo llvm-cov"
     try:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
+        completed = (
+            subprocess.run(command, capture_output=True, text=True, check=False)
+            if capture_output
+            else subprocess.run(command, check=False)
         )
     except OSError as error:
-        raise RuntimeError(f"failed to run cargo llvm-cov: {error}") from error
+        raise RuntimeError(f"failed to run {label}: {error}") from error
 
     if completed.returncode != 0:
-        detail = completed.stderr.strip() or f"exit code {completed.returncode}"
-        raise RuntimeError(f"cargo llvm-cov failed: {detail}")
+        if capture_output:
+            detail = completed.stderr.strip() or f"exit code {completed.returncode}"
+            raise RuntimeError(f"{label} failed: {detail}")
+        raise RuntimeError(f"{label} failed with exit code {completed.returncode}")
+
+    return completed
+
+
+def load_llvm_cov_report(manifest_path: Path | None = None) -> dict[str, Any]:
+    run_cargo_llvm_cov(["--workspace"], manifest_path)
+    completed = run_cargo_llvm_cov(
+        ["report", "--json", "--summary-only"],
+        manifest_path,
+        capture_output=True,
+    )
 
     try:
         parsed = json.loads(completed.stdout)
@@ -150,10 +166,9 @@ def format_metrics(metrics: Sequence[MetricCoverage]) -> str:
 def format_failure(report: CoverageReport) -> str:
     incomplete_totals = [metric for metric in report.totals if not metric.is_complete]
     lines = [
-        f"error: workspace code coverage is below 100% ({format_metrics(incomplete_totals)})"
+        f"error: workspace code coverage is below 100% ({format_metrics(incomplete_totals)})",
+        *(f"  {gap.filename}: {format_metrics(gap.metrics)}" for gap in report.file_gaps),
     ]
-    for gap in report.file_gaps:
-        lines.append(f"  {gap.filename}: {format_metrics(gap.metrics)}")
     return "\n".join(lines)
 
 
@@ -161,12 +176,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Check that workspace code coverage via cargo llvm-cov is 100%."
     )
-    parser.add_argument(
-        "--manifest-path",
-        type=Path,
-        default=None,
-        help="Path to Cargo.toml",
-    )
+    parser.add_argument("--manifest-path", type=Path, help="Path to Cargo.toml")
     return parser.parse_args(argv)
 
 

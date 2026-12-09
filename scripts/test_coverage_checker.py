@@ -57,8 +57,12 @@ class CoverageCheckerTests(unittest.TestCase):
                 }
             ],
         )
-        fake_result = subprocess.CompletedProcess(
+        run_result = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        report_result = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout=json.dumps(payload),
             stderr="",
@@ -66,7 +70,9 @@ class CoverageCheckerTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            mock.patch("subprocess.run", return_value=fake_result) as run_mock,
+            mock.patch(
+                "subprocess.run", side_effect=[run_result, report_result]
+            ) as run_mock,
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -75,19 +81,34 @@ class CoverageCheckerTests(unittest.TestCase):
             )
 
         self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once_with(
+        self.assertEqual(
+            run_mock.call_args_list,
             [
-                "cargo",
-                "llvm-cov",
-                "--workspace",
-                "--json",
-                "--summary-only",
-                "--manifest-path",
-                "custom/Cargo.toml",
+                mock.call(
+                    [
+                        "cargo",
+                        "llvm-cov",
+                        "--workspace",
+                        "--manifest-path",
+                        "custom/Cargo.toml",
+                    ],
+                    check=False,
+                ),
+                mock.call(
+                    [
+                        "cargo",
+                        "llvm-cov",
+                        "report",
+                        "--json",
+                        "--summary-only",
+                        "--manifest-path",
+                        "custom/Cargo.toml",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ),
             ],
-            capture_output=True,
-            text=True,
-            check=False,
         )
         self.assertEqual(
             stdout.getvalue(),
@@ -110,8 +131,12 @@ class CoverageCheckerTests(unittest.TestCase):
                 },
             ],
         )
-        fake_result = subprocess.CompletedProcess(
+        run_result = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        report_result = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout=json.dumps(payload),
             stderr="",
@@ -119,7 +144,7 @@ class CoverageCheckerTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            mock.patch("subprocess.run", return_value=fake_result),
+            mock.patch("subprocess.run", side_effect=[run_result, report_result]),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -138,8 +163,12 @@ class CoverageCheckerTests(unittest.TestCase):
 
     def test_main_returns_1_when_totals_have_zero_coverable_items(self) -> None:
         payload = make_report(totals=make_summary((0, 0), (0, 0), (0, 0)))
-        fake_result = subprocess.CompletedProcess(
+        run_result = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        report_result = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout=json.dumps(payload),
             stderr="",
@@ -147,7 +176,7 @@ class CoverageCheckerTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            mock.patch("subprocess.run", return_value=fake_result),
+            mock.patch("subprocess.run", side_effect=[run_result, report_result]),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -162,35 +191,68 @@ class CoverageCheckerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "failed to run cargo llvm-cov"):
                 coverage_checker.load_llvm_cov_report()
 
+        ok_run = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        with mock.patch(
+            "subprocess.run",
+            side_effect=[ok_run, OSError("report failed")],
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "failed to run cargo llvm-cov report"
+            ):
+                coverage_checker.load_llvm_cov_report()
+
     def test_load_llvm_cov_report_handles_nonzero_exit(self) -> None:
-        fake_result = subprocess.CompletedProcess(
+        failed_run = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
             returncode=101,
-            stdout="",
-            stderr="test failed\n",
         )
-        with mock.patch("subprocess.run", return_value=fake_result):
-            with self.assertRaisesRegex(RuntimeError, "cargo llvm-cov failed: test failed"):
+        with mock.patch("subprocess.run", return_value=failed_run):
+            with self.assertRaisesRegex(
+                RuntimeError, "cargo llvm-cov failed with exit code 101"
+            ):
+                coverage_checker.load_llvm_cov_report()
+
+        ok_run = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        failed_report = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
+            returncode=101,
+            stdout="",
+            stderr="report error\n",
+        )
+        with mock.patch("subprocess.run", side_effect=[ok_run, failed_report]):
+            with self.assertRaisesRegex(
+                RuntimeError, "cargo llvm-cov report failed: report error"
+            ):
                 coverage_checker.load_llvm_cov_report()
 
     def test_load_llvm_cov_report_handles_invalid_json_and_non_object(self) -> None:
-        invalid_json = subprocess.CompletedProcess(
+        ok_run = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        invalid_json = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout="{bad",
             stderr="",
         )
-        with mock.patch("subprocess.run", return_value=invalid_json):
+        with mock.patch("subprocess.run", side_effect=[ok_run, invalid_json]):
             with self.assertRaisesRegex(RuntimeError, "invalid cargo llvm-cov JSON"):
                 coverage_checker.load_llvm_cov_report()
 
         non_object = subprocess.CompletedProcess(
-            args=["cargo", "llvm-cov"],
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout=json.dumps([]),
             stderr="",
         )
-        with mock.patch("subprocess.run", return_value=non_object):
+        with mock.patch("subprocess.run", side_effect=[ok_run, non_object]):
             with self.assertRaisesRegex(RuntimeError, "expected top-level object"):
                 coverage_checker.load_llvm_cov_report()
 
@@ -282,15 +344,19 @@ class CoverageCheckerTests(unittest.TestCase):
 
     def test_entrypoint_exits_with_main_return_code(self) -> None:
         payload = make_report(totals=make_summary((4, 4), (8, 8), (2, 2)))
-        fake_result = subprocess.CompletedProcess(
+        run_result = subprocess.CompletedProcess(
             args=["cargo", "llvm-cov"],
+            returncode=0,
+        )
+        report_result = subprocess.CompletedProcess(
+            args=["cargo", "llvm-cov", "report"],
             returncode=0,
             stdout=json.dumps(payload),
             stderr="",
         )
         stdout = io.StringIO()
         with (
-            mock.patch("subprocess.run", return_value=fake_result),
+            mock.patch("subprocess.run", side_effect=[run_result, report_result]),
             mock.patch.object(sys, "argv", ["coverage_checker.py"]),
             redirect_stdout(stdout),
             self.assertRaises(SystemExit) as exited,
