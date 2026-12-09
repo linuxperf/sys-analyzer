@@ -31,6 +31,10 @@
 
 - After implementing code changes, run the test suite with coverage enabled and add tests for uncovered code. Repeat until the tests pass and the coverage report shows 100% project-wide code coverage before marking the work complete.
 
+### Run all check scripts in `scripts/`
+
+- After implementing code changes, run every check script in `scripts/` (excluding `test_*.py` test files) and resolve any reported violations until all check scripts exit `0` before marking the work complete.
+
 ## Agent skills
 
 ### Issue tracker
