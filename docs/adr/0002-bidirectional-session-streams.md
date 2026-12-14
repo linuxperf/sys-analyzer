@@ -1,20 +1,18 @@
-# Separate bidirectional Session streams by function
+# Split Session traffic between manage and task
 
-Target hosts may block inbound connections, so the Agent opens six persistent bidirectional gRPC streams over one outbound connection to the Controller. Each function has its own stream so heartbeats and control messages do not share a stream queue with large Task Results.
+Target hosts may block inbound connections, so the Agent calls two gRPC services on the Controller over one outbound connection. The `manage` service uses unary RPCs for Agent requests. The `task` service uses one server-streaming RPC to deliver commands in order.
 
-| Stream | Agent to Controller | Controller to Agent |
-| --- | --- | --- |
-| `register` | Agent registration | Session ID and readiness confirmation |
-| `heartbeat` | Periodic heartbeat | Heartbeat acknowledgment |
-| `dispatch` | Receipt acknowledgment | Shell Task or Process Snapshot Task dispatch |
-| `cancel` | Receipt acknowledgment | Cancel Task |
-| `shutdown` | Receipt acknowledgment | Shutdown Agent |
-| `report` | Task started and finished reports, including successful Task Results | Report acknowledgment |
+| RPC | Type | Agent request | Controller response |
+| --- | --- | --- | --- |
+| `manage.register` | Unary | Agent registration | Fresh Session ID |
+| `manage.heartbeat` | Unary | Periodic heartbeat | Heartbeat acknowledgment |
+| `manage.report` | Unary | Task started or finished report, including the Task Result on success | Report acknowledgment |
+| `task.subscribe` | Server streaming | Subscribe with the Session ID | Readiness confirmation followed by dispatch, Cancel Task, and Shutdown Agent commands |
 
 ## Consequences
 
-The Controller assigns a fresh Session ID during registration. The Agent goes Online once all six streams attach. Losing any stream closes the Session.
+Registration reserves the Agent ID. The Agent supplies the Session ID on every subsequent RPC. Once the Controller accepts the subscription, it marks the Agent Online and sends readiness as the first stream message. A setup timeout, heartbeat expiry, or the end of the command stream closes the Session and releases the reservation.
 
-gRPC preserves order within a stream only. The Controller keeps one ordered command queue and waits for acknowledgment of the last command before switching command streams. This adds a round trip at each switch but prevents Cancel or Shutdown from overtaking a dispatch. Acknowledgment confirms that the Agent has handled the command, without waiting for Task completion.
+The Controller sends Shell Task and Process Snapshot Task dispatches, Cancel Task, and Shutdown Agent through one ordered stream. The Agent applies commands to local state in receive order without waiting for Task completion. This prevents Cancel or Shutdown from overtaking a dispatch and removes the need for acknowledgments when switching streams.
 
-Keeping started and finished reports together preserves their order. Report acknowledgments do not trigger retries or change the single delivery attempt in ADR-0004.
+The Agent cannot send reports back through a server-streaming RPC. A separate unary call keeps large Task Results out of heartbeats. The Agent sends reports sequentially to preserve their order and never retries a terminal report if its acknowledgment is lost (ADR-0004).

@@ -10,7 +10,7 @@ Operators managing multiple Linux hosts need a lightweight, central way to inspe
 
 Build `sys-analyzer` as a Rust workspace providing three binaries—`sa-controller`, `sa-agent`, and `sa-cli`—over plaintext transport within an isolated management network:
 
-- Each Linux host runs an **Agent** (`sa-agent`) that dials the **Controller** (`sa-controller`) and maintains one **Session** with six persistent bidirectional gRPC streams. The Controller never initiates connections to Agents.
+- Each Linux host runs an **Agent** (`sa-agent`) that dials the **Controller** (`sa-controller`) and maintains one **Session** over one outbound gRPC connection to the `manage` and `task` services. The Controller never initiates connections to Agents.
 - Through that Session, the Controller tracks **Online** and **Offline** Agent lifecycle state, dispatches **Shell Tasks** and **Process Snapshot Tasks**, receives each Succeeded Task's **Task Result** (its **Shell Output** or **Process Snapshot**) in a single message into bounded in-memory storage, and delivers cancellation and graceful shutdown signals.
 - Operators use the **CLI** (`sa-cli`) to talk to the Controller over a plaintext JSON REST API to manage Agents, submit Tasks asynchronously, cancel or delete Tasks, and query instantaneous Task status and Task Results in either human-readable or JSON format.
 
@@ -21,7 +21,7 @@ Build `sys-analyzer` as a Rust workspace providing three binaries—`sa-controll
 3. As an operator, I want an Agent's Agent ID to default to its system hostname while allowing an explicit `--agent-id` override, so that Agents have human-meaningful identities out of the box and can also run multiple distinct instances in test or container environments.
 4. As an operator, I want the Controller to reject a new Session with `ALREADY_EXISTS` if an Online Agent already holds the same Agent ID, so that an accidental duplicate Agent instance cannot silently hijack an active Agent's identity.
 5. As an operator, I want an Agent to report its hostname, OS name, kernel version, binary version, and maximum Task concurrency upon registration, and for the Controller to record peer IP, first registration timestamp, latest heartbeat timestamp, and Online/Offline status, so that I have full visibility into registered hosts.
-6. As an operator, I want each Online Agent to send periodic heartbeats and for the Controller to mark the Agent Offline if heartbeats stop arriving within the timeout window, so that stale connections are detected automatically.
+6. As an operator, I want each Online Agent to send periodic heartbeats and for the Controller to mark the Agent Offline if neither a heartbeat nor a Task report arrives within the timeout window, so that stale connections are detected automatically.
 7. As an operator, I want a disconnected Agent to automatically reconnect and re-register using bounded exponential backoff, so that Agents recover seamlessly from transient network interruptions or Controller restarts.
 8. As an operator, I want to list all known Agents via `sa-cli agent list`, seeing both Online and Offline Agents along with their status and host metadata, so that I can survey fleet health at a glance.
 9. As an operator, I want to inspect a single Agent's full metadata via `sa-cli agent get`, so that I can verify version, concurrency capacity, peer address, and heartbeat recency for a specific host.
@@ -55,7 +55,7 @@ Build `sys-analyzer` as a Rust workspace providing three binaries—`sa-controll
 
 - Organize the repository as a single Rust Cargo workspace with four crates:
   - `sa-proto`: Protobuf schema and generated `tonic`/`prost` types for the Agent–Controller Session protocol.
-  - `sa-controller`: Central service hosting both the gRPC Session server and the JSON REST server over shared in-memory state; exposes a library startup entrypoint taking runtime configuration as well as the binary entrypoint.
+  - `sa-controller`: Central service hosting both the `manage` and `task` gRPC services and the JSON REST server over shared in-memory state; exposes a library startup entrypoint taking runtime configuration as well as the binary entrypoint.
   - `sa-agent`: Linux host daemon managing the outbound gRPC Session, heartbeats, reconnection loop, concurrency semaphore, Shell Task runner, and Process Snapshot Task collector; exposes both library and binary entrypoints.
   - `sa-cli`: Operator command-line tool communicating exclusively with the Controller's REST API; exposes a testable library runner accepting parsed/raw arguments and output writers alongside its binary entrypoint.
 - Rely on mature ecosystem libraries in accordance with repository rules: `tokio` for async runtime and process execution, `tonic` and `prost` for gRPC, `axum` for REST HTTP routing, `reqwest` for the CLI HTTP client, `clap` for CLI/daemon argument and environment variable parsing, `procfs` for Linux procfs parsing, `nix` and `uzers` (or equivalent mature Unix crates) for process-group signaling and UID-to-username lookup, `serde` and `serde_json` for JSON serialization, `uuid` for UUID v4 Task IDs, and `tracing` plus `tracing-subscriber` for stderr logging.
@@ -85,24 +85,37 @@ CLI flags override environment variables, which override built-in defaults. Acce
 
 ### Agent–Controller gRPC Session Protocol
 
-The Agent opens six bidirectional streaming RPCs on one gRPC service over the same outbound connection (ADR-0002).
+The Controller exposes two services on the same gRPC endpoint (ADR-0002). The Agent initiates every RPC over one outbound connection.
 
-- `register` opens first. The Agent sends `agent_id`, the Agent Instance's identifier, `hostname`, `os`, `kernel_version`, `agent_version`, and `max_concurrency`. The Controller acknowledges a valid registration with a fresh Session ID and keeps the stream open. It rejects a duplicate Online or pending Agent ID with `ALREADY_EXISTS`, a new Agent ID beyond capacity with `RESOURCE_EXHAUSTED`, or an invalid first message with `INVALID_ARGUMENT`.
-- `heartbeat` carries periodic timestamped heartbeats from the Agent and acknowledgments from the Controller.
-- On `dispatch`, the Controller sends either kind of Task.
-  - Dispatch Shell Task message: carries `task_id`, command string, timeout duration, and `max_result_bytes`.
-  - Dispatch Process Snapshot Task message: carries `task_id`, target selector (`pid`), deduplicated list of requested Snapshot Fields, timeout duration, and `max_result_bytes`.
-- On `cancel`, the Controller sends a Cancel Task request carrying `task_id`.
-- On `shutdown`, the Controller instructs the Agent to cancel active Tasks, drain reports, and exit.
-- On `report`, the Agent sends the following reports in order.
+#### Session setup
+
+1. The Agent calls the unary `manage.register` RPC with `agent_id`, the Agent Instance's identifier, `hostname`, `os`, `kernel_version`, `agent_version`, and `max_concurrency`. The Controller rejects a duplicate Online or pending Agent ID with `ALREADY_EXISTS`, a new Agent ID beyond capacity with `RESOURCE_EXHAUSTED`, or an invalid request with `INVALID_ARGUMENT`.
+2. The Controller reserves the Agent ID and capacity and returns a fresh Session ID. The Agent includes this ID in the initial gRPC metadata of every subsequent RPC for that Session.
+3. The Agent opens the server-streaming `task.subscribe` RPC. The Controller accepts one subscription per Session, marks the Agent Online, and sends readiness as the first response before any commands. The Agent waits for readiness before sending heartbeats or reports.
+
+The Controller rejects unknown or expired Session IDs, duplicate subscriptions, and premature heartbeats or reports without disrupting a valid Session. If setup times out, it invalidates the pending Session ID and releases the reservation.
+
+#### Command delivery
+
+The Controller drains one ordered queue into the `task.subscribe` response stream. Each response after readiness carries one command.
+
+- Dispatch Shell Task carries `task_id`, command string, timeout duration, and `max_result_bytes`.
+- Dispatch Process Snapshot Task carries `task_id`, target selector (`pid`), deduplicated list of requested Snapshot Fields, timeout duration, and `max_result_bytes`.
+- Cancel Task identifies the Task by `task_id`.
+- Shutdown Agent instructs the Agent to cancel active Tasks, drain reports, and exit.
+
+The Agent applies commands to local state in receive order without waiting for execution or cleanup to finish. Cancel and Shutdown cannot overtake earlier dispatches. Commands require no acknowledgment.
+
+#### Heartbeats and reports
+
+- Each unary `manage.heartbeat` call sends one timestamped heartbeat and returns an acknowledgment. Heartbeats run independently of report delivery.
+- Each unary `manage.report` call sends one of the following reports and returns an acknowledgment.
   - Task started report: carries `task_id`, transitioning the Task on the Controller from `Pending` to `Running`.
   - Task finished message: carries `task_id`, terminal status (`Succeeded`, `Failed`, `TimedOut`, `Cancelled`), optional exit code, and optional error/detail message. On `Succeeded`, it also carries the Task Result and its `truncated` flag. The result payload is separate raw `stdout` and `stderr` byte strings for a Shell Task or compact UTF-8 JSON bytes for a Process Snapshot Task. The Task finished message is the sole carrier of Task Result data (ADR-0004 and ADR-0005).
 
-The Controller drains one ordered command queue across `dispatch`, `cancel`, and `shutdown`. The Agent acknowledges commands in order on their respective streams after applying each request to local state, without waiting for execution or cleanup to finish. Before switching streams, the Controller waits for all outstanding acknowledgments on the previous stream. A timeout closes the Session.
+The Agent sends reports in queue order with at most one report RPC in flight per Session. All unary calls have deadlines. If a heartbeat or report call fails or times out, the Agent closes the affected Session. It never retries or replays an unacknowledged report (ADR-0004).
 
-The Controller acknowledges reports in order on `report`. A missing acknowledgment never causes a retry or replay (ADR-0004).
-
-The Agent supplies the Session ID in the initial gRPC metadata of every stream opened after `register`. The Controller rejects unknown or expired IDs and duplicate streams without disrupting the current Session. Registration reserves the Agent ID and capacity during setup. Once all six streams attach, the Controller marks the Agent Online, confirms readiness on `register`, and enables dispatch. The Agent opens the five remaining streams concurrently and waits for readiness before processing commands or sending reports on the new Session. If setup times out or any attached stream ends, close all streams, invalidate the Session ID, and release any pending reservation.
+#### Protocol limits
 
 - Both peers use a 9 MiB gRPC encoding and decoding limit per message. The Controller validates at startup that `max_result_bytes` is between 1 KiB and 8 MiB inclusive and the default Task timeouts are between 1 ms and 1 hour inclusive.
 - Registration metadata strings have a 1 KiB limit each. An Agent ID must contain 1–253 ASCII letters, digits, periods, hyphens, or underscores. `.` and `..` are invalid IDs. Task diagnostic strings are capped at 4 KiB and truncated at a UTF-8 character boundary. The Controller rejects commands over 64 KiB before admitting a Task.
@@ -111,14 +124,15 @@ The Agent supplies the Session ID in the initial gRPC metadata of every stream o
 
 - Agent ID defaults to the host's hostname and can be overridden via `--agent-id` or `SA_AGENT_ID`.
 - Each Agent Instance has a distinct identifier that persists across its reconnects and changes on process restart. The identifier correlates Task ownership across Sessions. The management network controls access. Only the current Session can refresh the Agent's heartbeat, submit Task reports, or cause the Agent to transition Offline on disconnect.
-- When all six streams are ready for a registered Agent ID:
+- When the Controller accepts `task.subscribe` for a registered Agent ID:
   - If the Agent ID was previously known and Offline, preserve its original `first_registered_at` timestamp, update host metadata, peer IP, and `last_heartbeat_at`, and transition it to `Online`.
-  - If new, create an `Online` Agent record.
+  - For a new Agent ID, create an `Online` record with `first_registered_at` and `last_heartbeat_at` set to the time the subscription was accepted.
 - The Controller retains up to `max_agents` known Agent records, including Online and Offline records. The default is 1,000 and is configurable. At capacity, existing Agent IDs can still register after going Offline. An operator must delete an Offline record before a new Agent ID can register.
-- Agent sends heartbeats every 10 seconds by default (configurable). Any inbound Agent message on any of the six streams also refreshes `last_heartbeat_at`. If the Controller receives no message from an Online Agent within 30 seconds by default (configurable), the Controller closes the Session and marks the Agent `Offline`.
-- Upon connection failure or termination of any Session stream (other than explicit `Shutdown`), the Agent does **not** kill locally running Tasks (per ADR-0003): running Tasks continue executing normally under their Task timeout and remain counted against `max_concurrency` until they finish, while the Agent retries connecting indefinitely using exponential backoff starting at 1 second up to a maximum of 30 seconds (configurable), resetting the backoff delay once the Session is ready.
-- The Agent keeps each running Task's Shell Output or Process Snapshot in bounded per-Task memory. At completion, timeout, or cancellation, it makes one immediate attempt to enqueue the Task finished message on the current Session's bounded outbound queue for `report`. It discards the report if no Session is current. If a current Session cannot enqueue it, the Agent discards the report and closes that Session. Queued reports are sent in order and discarded when their Session drops. `TaskStarted` is sent only on the current Session at start time. Reconnect does not replay reports.
-- Once the Controller queues Shutdown, it stops admitting new Tasks and Cancel requests for that Session. Earlier dispatches and Cancel requests retain their place before Shutdown. Repeated Shutdown requests return `202 Accepted` until the Session closes. On receiving Shutdown, the Agent stops accepting work and reconnecting, cancels locally running Tasks, and reports their actual outcomes. After shell cleanup and reporting snapshot cancellations, it gives queued reports up to five seconds to drain, closes all six streams, and exits with status code 0. An outstanding snapshot read whose outcome was already reported may continue until Agent exit. When the current Session closes, the Controller marks the Agent `Offline` and applies the ordinary `Lost` transition to unfinished Tasks.
+- The Agent calls `manage.heartbeat` every 10 seconds by default (configurable). Each valid heartbeat or report on the current Session refreshes `last_heartbeat_at`. The Controller ends the subscription when the time since `last_heartbeat_at` reaches the configured timeout (default 30 seconds).
+- When the current `task.subscribe` stream ends, the Controller invalidates the Session ID, marks the Agent `Offline`, and marks unfinished Tasks `Lost`. Completing an individual unary RPC successfully leaves the Session open.
+- Upon connection failure, setup failure, or loss of the command stream (other than explicit `Shutdown`), the Agent does **not** kill locally running Tasks (per ADR-0003): running Tasks continue executing normally under their Task timeout and remain counted against `max_concurrency` until they finish, while the Agent retries connecting indefinitely using exponential backoff starting at 1 second up to a maximum of 30 seconds (configurable), resetting the backoff delay once the Session is ready.
+- The Agent keeps each running Task's Shell Output or Process Snapshot in bounded per-Task memory. At completion, timeout, or cancellation, it makes one immediate attempt to enqueue the Task finished message on the current Session's bounded outbound queue for `manage.report`. It discards the report if no Session is current. If a current Session cannot enqueue it, the Agent discards the report and closes that Session. Queued reports are sent in order and discarded when their Session drops. `TaskStarted` is sent only on the current Session at start time. Reconnect does not replay reports.
+- Once the Controller queues Shutdown, it stops admitting new Tasks and Cancel requests for that Session. Earlier dispatches and Cancel requests retain their place before Shutdown. Repeated Shutdown requests return `202 Accepted` until the Session closes. On receiving Shutdown, the Agent stops accepting work and reconnecting, cancels locally running Tasks, and reports their actual outcomes. After shell cleanup and reporting snapshot cancellations, it gives queued and in-flight reports up to five seconds to drain, ends the subscription, and exits with status code 0. An outstanding snapshot read whose outcome was already reported may continue until Agent exit. When the current Session closes, the Controller marks the Agent `Offline` and applies the ordinary `Lost` transition to unfinished Tasks.
 
 ### Task State Machine and In-Memory Storage
 
@@ -126,7 +140,7 @@ The Agent supplies the Session ID in the initial gRPC metadata of every stream o
 - The Task deadline starts when the Agent admits execution. Queue time is excluded. Use a monotonic clock. The first observed completion, timeout, or cancellation determines the outcome. The execution rules below govern when that outcome is reported.
 - Task states:
   - `Pending`: created on the Controller and written to the Online Agent's outbound Session queue, awaiting start or immediate terminal outcome from the Agent.
-  - `Running`: Agent acknowledged execution start.
+  - `Running`: the Controller received the Agent's Task started report.
   - `Succeeded`: the Agent finished collection within the deadline and reported a Task Result. A Shell Task also requires exit code zero.
   - `Failed`: the shell exited unsuccessfully or failed to spawn, the required snapshot identity could not be read, or the Agent rejected the Task (such as exceeding `max_concurrency`).
   - `TimedOut`: the Task deadline elapsed before completion. Shell Task cleanup and outstanding snapshot reads follow their respective execution rules.
@@ -209,7 +223,7 @@ The Agent supplies the Session ID in the initial gRPC metadata of every stream o
 
 - Verify observable behavior and domain invariants—HTTP status codes, JSON/CLI outputs, Task state transitions, child process cleanup, and retention/truncation invariants—rather than private implementation details.
 - Keep business logic in plain functions over domain types so state transitions, validation, eviction, truncation, and backoff rules can be exercised directly with simulated inputs and outputs without starting a server or client.
-- Avoid mocking transport or protocol layers: integration tests run the real axum REST server, all six real tonic gRPC streams, real Agent runtime, and real OS child processes on loopback ephemeral ports (`127.0.0.1:0`) with shortened configurable timers (millisecond-scale heartbeat/timeout settings) so tests remain fast and deterministic.
+- Avoid mocking transport or protocol layers: integration tests run the real axum REST server, both real tonic services (`manage` unary calls and the `task.subscribe` response stream), real Agent runtime, and real OS child processes on loopback ephemeral ports (`127.0.0.1:0`) with shortened configurable timers (millisecond-scale heartbeat/timeout settings) so tests remain fast and deterministic.
 - Run the full suite and measure the required 100% project-wide coverage on Linux under unprivileged credentials.
 
 ### Agreed Testing Seams
@@ -218,12 +232,12 @@ The Agent supplies the Session ID in the initial gRPC metadata of every stream o
    - Exercise plain domain functions directly over constructed domain inputs without network frameworks or I/O: Agent registration/heartbeat/reconnection state transitions, Task state machine transitions (including `Lost` and late terminal overwrites), `max_tasks` eviction ordering, `max_result_bytes` truncation accounting, Snapshot Field validation and `all`/default expansion, concurrency slot accounting, and exponential backoff calculation.
 2. **Primary End-to-End Seam (CLI Runner + Controller REST API over In-Process Controller and Agent)**:
    - Bind the in-process `sa-controller` to ephemeral ports and connect one or more in-process `sa-agent` instances. Exercise scenarios through both the `sa-cli` library entrypoint (capturing stdout/stderr buffers and exit status) and direct HTTP REST calls:
-     - Agent registration, host metadata reporting, duplicate Online Agent ID rejection (`ALREADY_EXISTS`), setup timeout releasing a pending registration, rejection of stale Session IDs after reconnect, transition to `Offline` on heartbeat timeout or loss of any one stream, exponential-backoff reconnection back to `Online`, graceful `Shutdown` cancelling active Tasks before exit, and `Offline`-only Agent deletion (`409` while Online).
+     - Agent registration, host metadata reporting, duplicate Online or pending Agent ID rejection (`ALREADY_EXISTS`), setup timeout releasing a pending registration, readiness preceding all commands, duplicate subscription rejection without disrupting the original stream, rejection of stale Session IDs after reconnect, transition to `Offline` on heartbeat expiry or loss of the command stream, exponential-backoff reconnection back to `Online`, graceful `Shutdown` cancelling active Tasks before exit, and `Offline`-only Agent deletion (`409` while Online).
      - Shell Task lifecycle: `Succeeded` with separate stdout/stderr Shell Output and `--stdout`/`--stderr` filtering, no Task Result visible while `Running`, non-zero exit `Failed` with exit code and no Shell Output, `TimedOut` verifying process group cleanup even after the shell exits while another group member holds an output pipe open, `Cancelled` mid-execution, and 1 MiB output truncation setting `truncated: true`.
      - Process Snapshot Task lifecycle: `--pid` capture, missing target PID `Failed`, default Snapshot Fields vs explicit `--fields` vs `--fields all`, invalid field `400`, and >1024 open file descriptors triggering `fds_truncated`.
      - Admission and ownership: a saturated dispatch queue returns `503` without storing a Task. At the Agent-record cap, known Agent IDs can reconnect. Cancel acceptance can race with normal completion. Shutdown acceptance closes admission for its Session. A replacement Agent Instance using the same Agent ID cannot resolve the original instance's `Lost` Task, and stale Session cleanup leaves the current Session intact.
-     - Boundary cases: delay dispatch acknowledgments and verify that Cancel and Shutdown cannot overtake earlier commands even at queue capacity. A command acknowledgment timeout closes the Session. Duplicate control requests coalesce while queued. Snapshot collection can omit an oversized field and keep later fields, and an outstanding read keeps its slot after the terminal outcome is reported. Commands at the size limit pass through unchanged, oversized commands are rejected before admission, and a maximum-size Task Result fits the gRPC envelope. JSON output includes `null` for an empty success and an error object for a failed request.
-     - Delivery and shutdown: a full Agent report queue closes the Session and causes unreported Tasks to become `Lost`. A repeated Shutdown remains accepted while the Session drains, and new Tasks or Cancel requests receive a conflict. A missing report acknowledgment never causes replay. A report still queued when the Session closes is discarded and remains absent after reconnect.
+     - Boundary cases: pause command consumption, fill the dispatch queue, enqueue Cancel and Shutdown, then resume and verify the Agent applies all commands in admission order. Duplicate control requests coalesce while queued. Snapshot collection can omit an oversized field and keep later fields, and an outstanding read keeps its slot after the terminal outcome is reported. Commands at the size limit pass through unchanged, oversized commands are rejected before admission, and a maximum-size Task Result fits the gRPC envelope. JSON output includes `null` for an empty success and an error object for a failed request.
+     - Delivery and shutdown: a full Agent report queue closes the Session and causes unreported Tasks to become `Lost`. A repeated Shutdown remains accepted while the Session drains, and new Tasks or Cancel requests receive a conflict. Delay a report response and verify heartbeats continue while the next report waits. A report timeout closes the Session without replay. A report still queued when the Session closes is discarded and remains absent after reconnect.
      - Public contracts: reject invalid Agent IDs, Task inputs, and oversized HTTP bodies with stable error codes. Verify Snapshot JSON shape, missing optional metadata, result nullability, Task ordering, and CLI flag precedence over environment variables and defaults.
      - Fault and capacity behavior: Session drop mid-Task where the Agent reconnects before completion (Controller immediately marks the Task `Lost`, Agent keeps the Task running without killing it, then sends the Task finished message with its Task Result on the new Session so the Controller overwrites `Lost` into the final state); Session drop where the Task finishes while still disconnected or sending fails (Agent lets the Task finish normally and discards the result without retrying, so the Task stays `Lost` after a later reconnect); Offline Agent Task rejection (`409`); Agent `max_concurrency` overflow failing excess Tasks (including Tasks still running across a disconnect continuing to occupy concurrency slots); Controller `max_tasks` eviction removing oldest non-active Tasks while sparing active Tasks; non-active-only Task deletion (`409` while active, and late Agent reports for deleted `Lost` Tasks ignored); and `--json` vs human-readable CLI output parity.
 3. **Narrow Secondary Seam (Injectable Procfs Root Path on Agent Snapshot Collector)**:
