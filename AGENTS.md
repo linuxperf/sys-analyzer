@@ -1,5 +1,9 @@
 ## Coding principles
 
+### Follow the rules in `docs/my/`
+
+- Before writing or modifying code, read all Markdown files under `docs/my/` and follow every rule that applies to the change.
+
 ### Prefer mature third-party libraries
 
 - Before writing non-trivial functionality (parsing, CLI handling, HTTP, retries, date/time, serialization, concurrency, etc.), check whether a mature, well-maintained library already solves it, and use it instead of hand-rolling.
