@@ -10,6 +10,7 @@
 
 - Optimize for code that a human can read and maintain; prefer clarity over cleverness, brevity, or micro-optimization.
 - Use descriptive names, small focused functions, and straightforward control flow; avoid deep nesting and dense one-liners.
+- Use the most concise idiomatic implementation for each Rust function body that preserves correctness and readability. Avoid redundant bindings, branches, and explicit returns.
 - Only trade readability for performance when there is a measured need, and record the trade-off in the PR/commit message.
 
 ### No code comments
